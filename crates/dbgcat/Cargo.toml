@@ -1,0 +1,15 @@
+[package]
+name = "dbgcat"
+description = "Console debug output capture: OutputDebugString and kernel DbgPrint to stdout/file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dbgview-core.workspace = true
+
+[dependencies.windows-sys]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_Security"]
