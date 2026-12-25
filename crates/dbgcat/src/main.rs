@@ -34,7 +34,7 @@ USAGE: dbgcat [options]
 
   -g, --global          capture session 0 (services) too        [admin]
   -k, --kernel          capture kernel DbgPrint                  [admin]
-  -v, --verbose-kernel  enable all kernel debug print levels     [admin]
+  -v, --verbose-kernel  -k with all debug print levels enabled   [admin]
       --no-local        do not capture this logon session
   -i, --include PAT     show only matching lines
   -x, --exclude PAT     hide matching lines
@@ -124,7 +124,10 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "-g" | "--global" => a.global = true,
             "-k" | "--kernel" => a.kernel = true,
-            "-v" | "--verbose-kernel" => a.verbose = true,
+            "-v" | "--verbose-kernel" => {
+                a.verbose = true;
+                a.kernel = true;
+            }
             "--no-local" => a.local = false,
             "-i" | "--include" => a.include = value(&arg)?,
             "-x" | "--exclude" => a.exclude = value(&arg)?,
@@ -389,7 +392,8 @@ fn main() -> ExitCode {
             Err(e) => eprintln!("dbgcat: kernel capture: {e}{admin_hint}"),
         }
     }
-    if args.verbose {
+    // The levels are system-wide: leave them alone when nothing captures the output.
+    if args.verbose && kernel.is_some() {
         match VerboseKernel::enable() {
             Ok(v) => verbose = Some(v),
             Err(e) => eprintln!("dbgcat: verbose kernel output: {e}"),

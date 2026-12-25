@@ -2,8 +2,9 @@
 //!
 //! Pattern syntax (DebugView-compatible superset): terms separated by `;`, each a
 //! case-insensitive substring with `*` / `?` wildcards; a term written as `/regex/` is a
-//! regular expression. A field that is a single `/regex/` may contain `;`. All terms of a
-//! field compile into one regex, so matching costs one pass per line.
+//! regular expression. It ends at the first unescaped `/` before a `;` or the end of the
+//! field, so the expression itself may contain `;`. All terms of a field compile into one
+//! regex, so matching costs one pass per line.
 
 use regex::Regex;
 
@@ -15,20 +16,27 @@ pub struct Matcher {
 impl Matcher {
     /// `Ok(None)` for an empty spec.
     pub fn compile(spec: &str) -> Result<Option<Matcher>, String> {
-        let spec = spec.trim();
-        if spec.is_empty() {
-            return Ok(None);
-        }
         let mut alts: Vec<String> = Vec::new();
-        if let Some(re) = whole_regex(spec) {
-            alts.push(re.to_owned());
-        } else {
-            for term in spec.split(';').map(str::trim).filter(|t| !t.is_empty()) {
-                match whole_regex(term) {
-                    Some(re) => alts.push(re.to_owned()),
-                    None => alts.push(wildcard(term)),
-                }
+        let mut rest = spec;
+        loop {
+            rest = rest.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+            if rest.is_empty() {
+                break;
             }
+            if let Some((re, tail)) = regex_term(rest) {
+                alts.push(re.to_owned());
+                rest = tail;
+                continue;
+            }
+            let (term, tail) = rest.split_once(';').unwrap_or((rest, ""));
+            let term = term.trim_end();
+            // `/foo\/` is an unfinished regex: let it fail to compile rather than search
+            // for it literally.
+            match term.strip_prefix('/').and_then(|t| t.strip_suffix('/')) {
+                Some(re) => alts.push(re.to_owned()),
+                None => alts.push(wildcard(term)),
+            }
+            rest = tail;
         }
         if alts.is_empty() {
             return Ok(None);
@@ -51,8 +59,24 @@ impl Matcher {
     }
 }
 
-fn whole_regex(s: &str) -> Option<&str> {
-    (s.len() >= 2 && s.starts_with('/') && s.ends_with('/')).then(|| &s[1..s.len() - 1])
+/// Splits a `/regex/` term off the start of `s`: the expression and what follows the
+/// closing `/`. `None` when `s` starts with something else (`/usr/bin` is plain text).
+fn regex_term(s: &str) -> Option<(&str, &str)> {
+    let body = s.strip_prefix('/')?;
+    let mut escaped = false;
+    for (i, c) in body.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '/' {
+            let tail = body[i + 1..].trim_start();
+            if tail.is_empty() || tail.starts_with(';') {
+                return Some((&body[..i], tail));
+            }
+        }
+    }
+    None
 }
 
 fn wildcard(term: &str) -> String {
@@ -158,9 +182,34 @@ mod tests {
     }
 
     #[test]
+    fn several_regex_terms_are_separate() {
+        let x = m("/err(or)?:/; /^warn/");
+        assert!(x.is_match("an error: 5"));
+        assert!(x.is_match("Warning"));
+        assert!(!x.is_match("no warn here"));
+        // A ';' inside an expression does not end it, wherever the term stands.
+        for spec in ["/a;b/; foo.exe", "foo.exe; /a;b/"] {
+            let x = m(spec);
+            assert!(x.is_match("a;b") && x.is_match("foo.exe"), "{spec}");
+            assert!(!x.is_match("a") && !x.is_match("b/"), "{spec}");
+        }
+    }
+
+    #[test]
+    fn slashes_that_do_not_end_a_regex() {
+        let x = m(r"/a\/; b/");
+        assert!(x.is_match("a/; b"));
+        assert!(!x.is_match("a/"));
+        let x = m("/usr/bin; lib");
+        assert!(x.is_match("in /usr/bin here") && x.is_match("lib"));
+        assert!(!x.is_match("usr"));
+    }
+
+    #[test]
     fn empty_and_invalid() {
         assert!(Matcher::compile("  ; ").unwrap().is_none());
         assert!(Matcher::compile("/(/").is_err());
+        assert!(Matcher::compile(r"/foo\/").is_err());
     }
 
     #[test]

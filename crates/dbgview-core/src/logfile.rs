@@ -171,6 +171,12 @@ impl LogWriter {
         })
     }
 
+    /// Changes the rotation of a running log (see [`LogWriter::open`]).
+    pub fn set_rotation(&mut self, rotate_at: u64, keep: u32) {
+        self.rotate_at = rotate_at;
+        self.keep = keep.max(1);
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

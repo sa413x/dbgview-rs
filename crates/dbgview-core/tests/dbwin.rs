@@ -68,11 +68,13 @@ fn captures_own_output_in_order_with_process_name() {
     ods_a("frag-b\n");
     let long = format!("dbwin-test long {}", "x".repeat(10_000));
     ods_a(&format!("{long}\n"));
+    let long_utf8 = format!("dbwin-test utf-8 {}", "я".repeat(5_000));
+    ods_a(&format!("{long_utf8}\n"));
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let n = sink.0.lock().unwrap().1.len();
-        if n >= N + 3 || Instant::now() > deadline {
+        if n >= N + 4 || Instant::now() > deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -85,7 +87,7 @@ fn captures_own_output_in_order_with_process_name() {
         g.1.iter()
             .filter(|l| l.1.starts_with("dbwin-test"))
             .collect();
-    assert_eq!(ours.len(), N + 3, "every message arrives exactly once");
+    assert_eq!(ours.len(), N + 4, "every message arrives exactly once");
     for (i, l) in ours.iter().take(N).enumerate() {
         assert_eq!(l.1, format!("dbwin-test {i}"));
         assert_eq!(l.2, Source::Local);
@@ -104,5 +106,10 @@ fn captures_own_output_in_order_with_process_name() {
         ours[N + 2].1,
         long,
         "messages longer than the 4 KiB buffer are reassembled"
+    );
+    assert_eq!(
+        ours[N + 3].1,
+        long_utf8,
+        "characters cut by the 4 KiB buffer are reassembled"
     );
 }

@@ -497,6 +497,84 @@ unsafe extern "system" fn driver_proc(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARA
     0
 }
 
+// ---- Log rotation --------------------------------------------------------------------
+
+const ID_ROTATE: u16 = 101;
+const ID_KEEP: u16 = 102;
+
+struct RotationState {
+    init: (u32, u32),
+    result: Cell<Option<(u32, u32)>>,
+}
+
+/// Edits the log file size in MB (0: no rotation) and the number of old files to keep.
+pub fn rotation_dialog(owner: HWND, current: (u32, u32)) -> Option<(u32, u32)> {
+    let mut t = Template::new("Log Rotation", 220, 93);
+    t.label("&Start a new file at (MB, 0 = never):", 7, 9, 130, 9)
+        .edit(ID_ROTATE, 140, 7, 73, ES_NUMBER);
+    t.label("Old files to &keep:", 7, 26, 130, 9)
+        .edit(ID_KEEP, 140, 24, 73, ES_NUMBER);
+    t.label(
+        "A full app.log becomes app.1.log, the one before it app.2.log and so on.",
+        7,
+        45,
+        206,
+        18,
+    );
+    t.button("OK", IDOK as u16, 107, 72, 52, true);
+    t.button("Cancel", IDCANCEL as u16, 162, 72, 52, false);
+    let st = RotationState {
+        init: current,
+        result: Cell::new(None),
+    };
+    (t.run(owner, rotation_proc, &st) == IDOK as isize)
+        .then(|| st.result.get())
+        .flatten()
+}
+
+unsafe extern "system" fn rotation_proc(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(b) = dark::dialog_ctlcolor(msg, wp, lp) {
+        return b;
+    }
+    if msg == WM_INITDIALOG {
+        dark::init_dialog(dlg);
+        unsafe { SetWindowLongPtrW(dlg, GWLP_USERDATA, lp as _) };
+        let st = unsafe { &*(lp as *const RotationState) };
+        set_text(dlg, ID_ROTATE, &st.init.0.to_string());
+        set_text(dlg, ID_KEEP, &st.init.1.to_string());
+        return 1;
+    }
+    let Some(st) = (unsafe { state::<RotationState>(dlg) }) else {
+        return 0;
+    };
+    if msg != WM_COMMAND {
+        return 0;
+    }
+    match loword(wp) as i32 {
+        IDOK => {
+            let number = |id| get_text(dlg, id).trim().parse::<u32>().ok();
+            let mb = number(ID_ROTATE).filter(|mb| *mb <= 1 << 20);
+            let keep = number(ID_KEEP).filter(|n| (1..=1000).contains(n));
+            let (field, text) = match (mb, keep) {
+                (Some(mb), Some(keep)) => {
+                    st.result.set(Some((mb, keep)));
+                    unsafe { EndDialog(dlg, IDOK as isize) };
+                    return 1;
+                }
+                (None, _) => (ID_ROTATE, "Enter a size between 0 and 1048576 MB."),
+                (_, None) => (ID_KEEP, "Enter a number of files between 1 and 1000."),
+            };
+            message_box(dlg, text, MB_OK | MB_ICONWARNING);
+            unsafe { SetFocus(GetDlgItem(dlg, field as i32)) };
+        }
+        IDCANCEL => unsafe {
+            EndDialog(dlg, IDCANCEL as isize);
+        },
+        _ => return 0,
+    }
+    1
+}
+
 // ---- History limit -------------------------------------------------------------------
 
 const ID_LIMIT: u16 = 101;

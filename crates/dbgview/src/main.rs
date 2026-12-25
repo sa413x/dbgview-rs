@@ -9,7 +9,7 @@ mod settings;
 mod ui;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -62,11 +62,11 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExe
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::dialogs::{FilterEdit, compile, filter_dialog, limit_dialog};
-use crate::settings::{COLUMNS, Settings};
+use crate::dialogs::{FilterEdit, compile, filter_dialog, limit_dialog, rotation_dialog};
+use crate::settings::{COLUMNS, CapOption, Failed, Settings};
 use crate::ui::{
-    APP_NAME, Metrics, brush, create_font, hiword, loword, message_box, open_file_dialog,
-    pick_face, rect_h, save_file_dialog, scale, set_clipboard_text, thousands,
+    APP_NAME, Metrics, brush, create_font, hiword, log_file_dialog, loword, message_box,
+    open_file_dialog, pick_face, rect_h, save_file_dialog, scale, set_clipboard_text, thousands,
 };
 
 const IDC_LIST: usize = 100;
@@ -78,6 +78,7 @@ const ID_FILE_SAVE: u16 = 1002;
 const ID_FILE_SAVEAS: u16 = 1003;
 const ID_FILE_LOG: u16 = 1004;
 const ID_FILE_EXIT: u16 = 1005;
+const ID_FILE_ROTATION: u16 = 1006;
 const ID_EDIT_COPY: u16 = 1101;
 const ID_EDIT_SELECTALL: u16 = 1102;
 const ID_EDIT_FIND: u16 = 1103;
@@ -235,7 +236,11 @@ struct App {
     log: Arc<Mutex<Option<LogWriter>>>,
     ingest: RefCell<Option<Ingest>>,
     caps: RefCell<Captures>,
+    /// The user's choices; see [`Failed`] for sources that could not start.
     s: RefCell<Settings>,
+    failed: Cell<Failed>,
+    /// A log was loaded: capture waits until the user turns it on again.
+    paused: Cell<bool>,
     filter: RefCell<Arc<FilterSet>>,
 
     // Listview ↔ store view synchronization.
@@ -295,6 +300,8 @@ impl App {
             ingest: RefCell::new(Some(ingest)),
             caps: RefCell::new(Captures::default()),
             s: RefCell::new(settings),
+            failed: Cell::new(Failed::default()),
+            paused: Cell::new(false),
             filter: RefCell::new(Arc::new(FilterSet::default())),
             base: Cell::new(0),
             count: Cell::new(0),
@@ -454,7 +461,6 @@ impl App {
         if self.s.borrow().on_top {
             self.apply_on_top();
         }
-        self.apply_capture();
         self.refresh_state();
     }
 
@@ -964,11 +970,13 @@ impl App {
                 MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED },
             );
         };
-        check(ID_CAP_EVENTS, s.capture);
-        check(ID_CAP_WIN32, s.cap_local);
-        check(ID_CAP_GLOBAL, s.cap_global);
-        check(ID_CAP_KERNEL, s.cap_kernel);
-        check(ID_CAP_VERBOSE, s.verbose);
+        let capturing = self.capturing();
+        let failed = self.failed.get();
+        check(ID_CAP_EVENTS, capturing);
+        check(ID_CAP_WIN32, s.enabled(CapOption::Local, failed));
+        check(ID_CAP_GLOBAL, s.enabled(CapOption::Global, failed));
+        check(ID_CAP_KERNEL, s.enabled(CapOption::Kernel, failed));
+        check(ID_CAP_VERBOSE, s.enabled(CapOption::Verbose, failed));
         check(ID_CAP_MERGE, s.merge);
         check(ID_OPT_ONTOP, s.on_top);
         check(ID_OPT_AUTOSCROLL, s.autoscroll);
@@ -977,7 +985,7 @@ impl App {
         check(ID_FILE_LOG, logging);
         let tb = self.toolbar.get();
         for (id, on) in [
-            (ID_CAP_EVENTS, s.capture),
+            (ID_CAP_EVENTS, capturing),
             (ID_OPT_AUTOSCROLL, s.autoscroll),
             (ID_OPT_CLOCK, s.clock),
             (ID_OPT_ONTOP, s.on_top),
@@ -1003,7 +1011,6 @@ impl App {
         if sb.is_null() {
             return;
         }
-        let s = self.s.borrow();
         let caps = self.caps.borrow();
         let mut active = Vec::new();
         if caps.local.is_some() {
@@ -1020,12 +1027,12 @@ impl App {
                 (Backend::Etw, true) => "Kernel (ETW, verbose)",
             });
         }
-        let cap = if !s.capture || active.is_empty() {
+        let cap = if active.is_empty() {
             "Capture off".to_owned()
         } else {
             format!("Capturing: {}", active.join(", "))
         };
-        drop((s, caps));
+        drop(caps);
 
         let (total, shown, mem, limit) = {
             let st = self.store.read().expect("store");
@@ -1070,141 +1077,171 @@ impl App {
 
     // ---- capture ----------------------------------------------------------------------
 
-    /// Starts/stops sources to match the settings; reports failures.
-    fn apply_capture(&self) {
+    /// Capture is on and not paused by a loaded log.
+    fn capturing(&self) -> bool {
+        self.s.borrow().capture && !self.paused.get()
+    }
+
+    /// Starts/stops sources to match the settings. Returns the errors and the options that
+    /// only lack administrator rights. Failures go to `failed`, never to the settings.
+    fn update_captures(&self) -> (Vec<String>, Vec<CapOption>) {
+        let mut errors = Vec::new();
+        let mut denied = Vec::new();
         let tx = match &*self.ingest.borrow() {
             Some(i) => i.sender(),
-            None => return,
+            None => return (errors, denied),
         };
-        let mut errors: Vec<String> = Vec::new();
-        let mut need_admin = false;
-        {
-            let mut s = self.s.borrow_mut();
-            let mut c = self.caps.borrow_mut();
-            let on = s.capture;
-            let mut start =
-                |slot: &mut Option<DbwinCapture>, want: &mut bool, src: Source, what: &str| {
-                    if !(on && *want) {
-                        *slot = None;
-                    } else if slot.is_none() {
-                        match DbwinCapture::start(src, tx.clone()) {
-                            Ok(cap) => *slot = Some(cap),
-                            Err(e) => {
-                                need_admin |= e == CaptureError::AccessDenied && !is_elevated();
-                                errors.push(format!("{what}: {e}"));
-                                *want = false;
-                            }
-                        }
-                    }
-                };
-            start(
+        let on = self.capturing();
+        let s = self.s.borrow();
+        let c = &mut *self.caps.borrow_mut();
+        let mut failed = self.failed.get();
+        let mut fail = |failed: &mut Failed, o: CapOption, what: &str, e: CaptureError| {
+            failed.insert(o);
+            if e == CaptureError::AccessDenied && !is_elevated() {
+                denied.push(o);
+            }
+            errors.push(format!("{what}: {e}"));
+        };
+        for (slot, o, src, what) in [
+            (
                 &mut c.local,
-                &mut s.cap_local,
+                CapOption::Local,
                 Source::Local,
                 "Capture Win32",
-            );
-            start(
+            ),
+            (
                 &mut c.global,
-                &mut s.cap_global,
+                CapOption::Global,
                 Source::Global,
                 "Capture Global Win32",
-            );
-            // Verbose output is a kernel capture option.
-            s.cap_kernel |= s.verbose;
-            if !(on && s.cap_kernel) {
-                c.verbose = None;
-                c.kernel = None;
-            } else if c.kernel.is_none() {
-                match KernelCapture::start(tx.clone(), self.shared.clone()) {
-                    Ok(k) => {
-                        // Not installed is the normal ETW case; anything else is news.
-                        if let Some(e) = k.driver_error()
-                            && *e != CaptureError::DriverMissing
-                        {
-                            errors.push(format!(
-                                "Capture Kernel: using ETW because the DebugView driver \
-                                 is unavailable: {e}."
-                            ));
-                        }
-                        c.kernel = Some(k);
-                    }
-                    Err(e) => {
-                        need_admin |= e == CaptureError::AccessDenied && !is_elevated();
-                        errors.push(format!("Capture Kernel: {e}"));
-                        s.cap_kernel = false;
-                        s.verbose = false;
-                    }
-                }
-            }
-            if !(on && s.cap_kernel && s.verbose) {
-                c.verbose = None;
-            } else if c.verbose.is_none() {
-                match VerboseKernel::enable() {
-                    Ok(v) => c.verbose = Some(v),
-                    Err(e) => {
-                        errors.push(format!("Verbose kernel output: {e}"));
-                        s.verbose = false;
-                    }
+            ),
+        ] {
+            if !(on && s.enabled(o, failed)) {
+                *slot = None;
+            } else if slot.is_none() {
+                match DbwinCapture::start(src, tx.clone()) {
+                    Ok(cap) => *slot = Some(cap),
+                    Err(e) => fail(&mut failed, o, what, e),
                 }
             }
         }
-        self.refresh_state();
-        if !errors.is_empty() {
-            let mut text = errors.join("\n\n");
-            if need_admin {
-                text.push_str("\n\nRestart as administrator?");
-                if message_box(self.hwnd.get(), &text, MB_YESNO | MB_ICONWARNING) == IDYES {
-                    self.relaunch_elevated();
+        if !(on && s.enabled(CapOption::Kernel, failed)) {
+            c.verbose = None;
+            c.kernel = None;
+        } else if c.kernel.is_none() {
+            match KernelCapture::start(tx, self.shared.clone()) {
+                Ok(k) => {
+                    // Not installed is the normal ETW case; anything else is news.
+                    if let Some(e) = k.driver_error()
+                        && *e != CaptureError::DriverMissing
+                    {
+                        errors.push(format!(
+                            "Capture Kernel: using ETW because the DebugView driver \
+                             is unavailable: {e}."
+                        ));
+                    }
+                    c.kernel = Some(k);
                 }
-            } else {
-                message_box(self.hwnd.get(), &text, MB_OK | MB_ICONWARNING);
+                Err(e) => fail(&mut failed, CapOption::Kernel, "Capture Kernel", e),
+            }
+        }
+        if !(on && s.enabled(CapOption::Verbose, failed)) {
+            c.verbose = None;
+        } else if c.verbose.is_none() {
+            match VerboseKernel::enable() {
+                Ok(v) => c.verbose = Some(v),
+                Err(e) => {
+                    failed.insert(CapOption::Verbose);
+                    errors.push(format!("Verbose kernel output: {e}"));
+                }
+            }
+        }
+        self.failed.set(failed);
+        (errors, denied)
+    }
+
+    /// Makes the running sources match the settings; reports failures.
+    fn apply_capture(&self) {
+        let (errors, denied) = self.update_captures();
+        self.refresh_state();
+        if errors.is_empty() {
+            return;
+        }
+        let mut text = errors.join("\n\n");
+        if denied.is_empty() {
+            message_box(self.hwnd.get(), &text, MB_OK | MB_ICONWARNING);
+            return;
+        }
+        text.push_str("\n\nRestart as administrator?");
+        if message_box(self.hwnd.get(), &text, MB_YESNO | MB_ICONWARNING) == IDYES {
+            let wanted = self.s.borrow().clone();
+            self.relaunch_elevated(&wanted);
+        } else {
+            // Declined: forget the choice rather than ask again at every start.
+            let mut s = self.s.borrow_mut();
+            for o in denied {
+                s.set(o, false);
             }
         }
     }
 
-    /// Enables an option that needs elevation, relaunching elevated when necessary.
-    fn toggle_admin_option(&self, get: fn(&mut Settings) -> &mut bool, what: &str) {
-        let enable = !*get(&mut self.s.borrow_mut());
-        if enable && !is_elevated() {
+    /// Flips a capture option, relaunching elevated when it needs that.
+    fn toggle_capture(&self, o: CapOption) {
+        let mut s = self.s.borrow().clone();
+        let on = !s.enabled(o, self.failed.get());
+        s.set(o, on);
+        s.capture |= on;
+        let needs_admin = match o {
+            CapOption::Local => None,
+            CapOption::Global => Some("Capturing session 0 (services)"),
+            CapOption::Kernel => Some("Kernel capture"),
+            CapOption::Verbose => Some("Verbose kernel output"),
+        };
+        if on
+            && !is_elevated()
+            && let Some(what) = needs_admin
+        {
             let text = format!(
                 "{what} requires administrator rights.\n\nRestart {APP_NAME} as administrator?"
             );
             if message_box(self.hwnd.get(), &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                {
-                    let mut s = self.s.borrow_mut();
-                    *get(&mut s) = true;
-                    s.capture = true;
-                }
-                if !self.relaunch_elevated() {
-                    *get(&mut self.s.borrow_mut()) = false;
-                    self.apply_capture();
-                }
+                self.relaunch_elevated(&s);
             }
             return;
         }
-        {
-            let mut s = self.s.borrow_mut();
-            *get(&mut s) = enable;
-            if enable {
-                s.capture = true;
-            }
+        *self.s.borrow_mut() = s;
+        if on {
+            let mut failed = self.failed.get();
+            failed.retry(o);
+            self.failed.set(failed);
+            self.paused.set(false);
         }
         self.apply_capture();
     }
 
-    fn relaunch_elevated(&self) -> bool {
-        self.save_settings();
+    /// Starts an elevated instance with the settings `wanted` and closes this one. When the
+    /// user refuses the elevation, this one carries on as it was.
+    fn relaunch_elevated(&self, wanted: &Settings) {
+        self.save_settings(wanted);
         // Release the DBWIN objects so the elevated instance can create them.
         *self.caps.borrow_mut() = Captures::default();
         let exe = std::env::current_exe()
             .map(|p| wide(&p.to_string_lossy()))
             .unwrap_or_default();
+        // The elevated process starts in another directory.
+        let log = self
+            .log
+            .lock()
+            .expect("log")
+            .as_ref()
+            .map(|w| std::path::absolute(w.path()).unwrap_or_else(|_| w.path().to_owned()));
+        let args = wide(&relaunch_args(wanted, log.as_deref()));
         let r = unsafe {
             ShellExecuteW(
                 self.hwnd.get(),
                 w!("runas"),
                 exe.as_ptr(),
-                std::ptr::null(),
+                args.as_ptr(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
             )
@@ -1212,10 +1249,8 @@ impl App {
         if r as isize > 32 {
             self.shutdown();
             unsafe { DestroyWindow(self.hwnd.get()) };
-            true
         } else {
             self.apply_capture();
-            false
         }
     }
 
@@ -1371,15 +1406,19 @@ impl App {
     }
 
     fn open(&self) {
-        let Some(path) = open_file_dialog(self.hwnd.get()) else {
-            return;
-        };
-        // A loaded log replaces the display; stop capturing so lines do not mix.
-        self.s.borrow_mut().capture = false;
+        if let Some(path) = open_file_dialog(self.hwnd.get()) {
+            self.load(&path);
+        }
+    }
+
+    /// Replaces the display with a log file.
+    fn load(&self, path: &Path) {
+        // Pause capture so that lines do not mix.
+        let was_paused = self.paused.replace(true);
         self.apply_capture();
         let busy = unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_WAIT)) };
         let r = fileio::load_into(
-            &path,
+            path,
             &mut self.store.write().expect("store"),
             &self.clock.get(),
         );
@@ -1388,6 +1427,8 @@ impl App {
             Ok(_) => {
                 *self.loaded_file.borrow_mut() =
                     path.file_name().map(|f| f.to_string_lossy().into_owned());
+                // The last saved file holds other lines: Save must ask before replacing it.
+                *self.save_path.borrow_mut() = None;
                 self.s.borrow_mut().autoscroll = false;
             }
             Err(e) => {
@@ -1396,6 +1437,8 @@ impl App {
                     &format!("Cannot open {}:\n{e}", path.display()),
                     MB_OK | MB_ICONERROR,
                 );
+                self.paused.set(was_paused);
+                self.apply_capture();
             }
         }
         self.sync();
@@ -1407,14 +1450,16 @@ impl App {
             self.refresh_state();
             return;
         }
-        let Some(path) = save_file_dialog(self.hwnd.get(), None) else {
+        let Some(path) = log_file_dialog(self.hwnd.get()) else {
             return;
         };
-        let (rotate, keep) = {
-            let s = self.s.borrow();
-            (s.log_rotate_mb as u64 * 1024 * 1024, s.log_keep)
-        };
-        match LogWriter::open(&path, true, rotate, keep) {
+        self.start_log(&path);
+        self.refresh_state();
+    }
+
+    fn start_log(&self, path: &Path) {
+        let (rotate, keep) = self.rotation();
+        match LogWriter::open(path, true, rotate, keep) {
             Ok(w) => *self.log.lock().expect("log") = Some(w),
             Err(e) => {
                 message_box(
@@ -1424,7 +1469,31 @@ impl App {
                 );
             }
         }
-        self.refresh_state();
+    }
+
+    /// Log rotation as [`LogWriter`] takes it: size in bytes and files to keep.
+    fn rotation(&self) -> (u64, u32) {
+        let s = self.s.borrow();
+        (s.log_rotate_mb as u64 * 1024 * 1024, s.log_keep)
+    }
+
+    fn edit_rotation(&self) {
+        let current = {
+            let s = self.s.borrow();
+            (s.log_rotate_mb, s.log_keep)
+        };
+        let Some((mb, keep)) = rotation_dialog(self.hwnd.get(), current) else {
+            return;
+        };
+        {
+            let mut s = self.s.borrow_mut();
+            s.log_rotate_mb = mb;
+            s.log_keep = keep;
+        }
+        let (rotate, keep) = self.rotation();
+        if let Some(w) = self.log.lock().expect("log").as_mut() {
+            w.set_rotation(rotate, keep);
+        }
     }
 
     fn choose_font(&self) {
@@ -1617,6 +1686,7 @@ impl App {
             ID_FILE_SAVE => self.save(false),
             ID_FILE_SAVEAS => self.save(true),
             ID_FILE_LOG => self.toggle_log(),
+            ID_FILE_ROTATION => self.edit_rotation(),
             ID_FILE_EXIT => unsafe {
                 PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
             },
@@ -1652,39 +1722,19 @@ impl App {
                 }
             }
             ID_CAP_EVENTS => {
-                {
-                    let mut s = self.s.borrow_mut();
-                    s.capture = !s.capture;
-                }
-                if self.s.borrow().capture {
+                let on = !self.capturing();
+                self.s.borrow_mut().capture = on;
+                self.paused.set(false);
+                if on {
+                    self.failed.set(Failed::default());
                     *self.loaded_file.borrow_mut() = None;
                 }
                 self.apply_capture();
             }
-            ID_CAP_WIN32 => {
-                {
-                    let mut s = self.s.borrow_mut();
-                    s.cap_local = !s.cap_local;
-                    if s.cap_local {
-                        s.capture = true;
-                    }
-                }
-                self.apply_capture();
-            }
-            ID_CAP_GLOBAL => {
-                self.toggle_admin_option(|s| &mut s.cap_global, "Capturing session 0 (services)")
-            }
-            ID_CAP_KERNEL => {
-                {
-                    // Turning kernel capture off also turns verbose output off.
-                    let mut s = self.s.borrow_mut();
-                    if s.cap_kernel {
-                        s.verbose = false;
-                    }
-                }
-                self.toggle_admin_option(|s| &mut s.cap_kernel, "Kernel capture")
-            }
-            ID_CAP_VERBOSE => self.toggle_admin_option(|s| &mut s.verbose, "Verbose kernel output"),
+            ID_CAP_WIN32 => self.toggle_capture(CapOption::Local),
+            ID_CAP_GLOBAL => self.toggle_capture(CapOption::Global),
+            ID_CAP_KERNEL => self.toggle_capture(CapOption::Kernel),
+            ID_CAP_VERBOSE => self.toggle_capture(CapOption::Verbose),
             ID_CAP_MERGE => {
                 let on = {
                     let mut s = self.s.borrow_mut();
@@ -1726,7 +1776,8 @@ impl App {
             }
             ID_OPT_FONT => self.choose_font(),
             ID_OPT_ADMIN => {
-                self.relaunch_elevated();
+                let wanted = self.s.borrow().clone();
+                self.relaunch_elevated(&wanted);
             }
             ID_HELP_ABOUT => {
                 let text = format!(
@@ -1746,11 +1797,12 @@ impl App {
 
     // ---- shutdown ---------------------------------------------------------------------
 
-    fn save_settings(&self) {
+    /// Saves `s` with the current window layout.
+    fn save_settings(&self, s: &Settings) {
         let hwnd = self.hwnd.get();
         let list = self.list.get();
         let dpi = self.dpi.get();
-        let mut s = self.s.borrow_mut();
+        let mut s = s.clone();
         let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
         wp.length = size_of::<WINDOWPLACEMENT>() as u32;
         if unsafe { GetWindowPlacement(hwnd, &mut wp) } != 0 {
@@ -1849,6 +1901,7 @@ fn build_menu() -> HMENU {
                 (ID_FILE_SAVEAS, "Save &As..."),
                 (0, ""),
                 (ID_FILE_LOG, "&Log to File..."),
+                (ID_FILE_ROTATION, "Log &Rotation..."),
                 (0, ""),
                 (ID_FILE_EXIT, "E&xit"),
             ],
@@ -2066,14 +2119,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.theme.set(Theme::current());
             }
             WM_CLOSE => {
-                app.save_settings();
+                app.save_settings(&app.s.borrow());
                 app.shutdown();
                 DestroyWindow(hwnd);
             }
             // Logoff or shutdown: the process ends after this returns, so release the
             // captures (and the driver service) now.
             WM_ENDSESSION if wp != 0 => {
-                app.save_settings();
+                app.save_settings(&app.s.borrow());
                 app.shutdown();
             }
             WM_DESTROY => PostQuitMessage(0),
@@ -2087,28 +2140,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 
 /// DebugView-style switches: /k kernel, /g global, /v verbose, /l <file> log to file.
-fn apply_args(s: &mut Settings) -> Option<PathBuf> {
+fn apply_args(s: &mut Settings, mut args: impl Iterator<Item = String>) -> Option<PathBuf> {
     let mut log = None;
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.to_ascii_lowercase().trim_start_matches(['/', '-']) {
-            "k" => {
-                s.cap_kernel = true;
-                s.capture = true;
+    while let Some(a) = args.next() {
+        let o = match a.to_ascii_lowercase().trim_start_matches(['/', '-']) {
+            "k" => CapOption::Kernel,
+            "g" => CapOption::Global,
+            "v" => CapOption::Verbose,
+            "l" => {
+                log = args.next().map(PathBuf::from);
+                continue;
             }
-            "g" => {
-                s.cap_global = true;
-                s.capture = true;
-            }
-            "v" => {
-                s.verbose = true;
-                s.cap_kernel = true;
-            }
-            "l" => log = it.next().map(PathBuf::from),
-            _ => {}
-        }
+            _ => continue,
+        };
+        s.set(o, true);
+        s.capture = true;
     }
     log
+}
+
+/// The switches [`apply_args`] reads back in an elevated instance. The saved settings are
+/// not enough: they do not name the log, and another administrator account has its own.
+fn relaunch_args(s: &Settings, log: Option<&Path>) -> String {
+    let mut args = Vec::new();
+    if s.capture {
+        for (on, switch) in [
+            (s.cap_kernel, "/k"),
+            (s.cap_global, "/g"),
+            (s.verbose, "/v"),
+        ] {
+            if on {
+                args.push(switch.to_owned());
+            }
+        }
+    }
+    if let Some(path) = log {
+        args.push(format!("/l \"{}\"", path.display()));
+    }
+    args.join(" ")
 }
 
 fn main() {
@@ -2116,7 +2185,7 @@ fn main() {
         std::process::exit(code);
     }
     let mut settings = Settings::load();
-    let log_arg = apply_args(&mut settings);
+    let log_arg = apply_args(&mut settings, std::env::args().skip(1));
     dark::init();
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
@@ -2158,16 +2227,7 @@ fn main() {
         let placement = settings.placement;
         let app = Box::into_raw(Box::new(App::new(settings)));
         if let Some(path) = log_arg {
-            match LogWriter::open(&path, true, 0, 5) {
-                Ok(w) => *(*app).log.lock().expect("log") = Some(w),
-                Err(e) => {
-                    message_box(
-                        std::ptr::null_mut(),
-                        &format!("Cannot open {}:\n{e}", path.display()),
-                        MB_OK | MB_ICONERROR,
-                    );
-                }
-            }
+            (*app).start_log(&path);
         }
         let hwnd = CreateWindowExW(
             0,
@@ -2208,7 +2268,8 @@ fn main() {
                 ShowWindow(hwnd, SW_SHOWNORMAL);
             }
         }
-        (*app).refresh_state();
+        // Only now: a failure may ask to restart elevated, which saves the window layout.
+        (*app).apply_capture();
 
         let accel = accelerators();
         let mut msg: MSG = std::mem::zeroed();
@@ -2228,5 +2289,103 @@ fn main() {
             DispatchMessageW(&msg);
         }
         drop(Box::from_raw(app));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `apply_args` on a command line split the way the new process splits it.
+    fn reparse(args: &str) -> (Settings, Option<PathBuf>) {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let line = wide(&format!("dbgview.exe {args}"));
+        let mut n = 0;
+        let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut n) };
+        assert!(!argv.is_null());
+        let split: Vec<String> = (1..n as usize)
+            .map(|i| unsafe {
+                let p = *argv.add(i);
+                let len = (0..).take_while(|&k| *p.add(k) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+            })
+            .collect();
+        unsafe { LocalFree(argv.cast()) };
+        let mut s = Settings {
+            capture: false,
+            ..Settings::default()
+        };
+        let log = apply_args(&mut s, split.into_iter());
+        (s, log)
+    }
+
+    #[test]
+    fn elevated_instance_gets_the_sources_and_the_log() {
+        let log = Path::new(r"C:\my logs\capture.log");
+        let wanted = Settings {
+            cap_global: true,
+            cap_kernel: true,
+            ..Settings::default()
+        };
+        let (s, path) = reparse(&relaunch_args(&wanted, Some(log)));
+        assert!(s.capture && s.cap_global && s.cap_kernel && !s.verbose);
+        assert_eq!(path.as_deref(), Some(log));
+    }
+
+    #[test]
+    fn verbose_switch_captures_kernel_output() {
+        let (s, _) = reparse("/v");
+        assert!(s.capture && s.cap_kernel && s.verbose);
+    }
+
+    #[test]
+    fn missing_rights_keep_the_choice_for_the_elevated_instance() {
+        if is_elevated() {
+            eprintln!("skipped: would start a real kernel capture");
+            return;
+        }
+        let app = App::new(Settings {
+            cap_local: false,
+            cap_kernel: true,
+            verbose: true,
+            ..Settings::default()
+        });
+        let (errors, denied) = app.update_captures();
+        assert_eq!((errors.len(), denied), (1, vec![CapOption::Kernel]));
+        let s = app.s.borrow();
+        assert!(!s.enabled(CapOption::Kernel, app.failed.get()));
+        let (elevated, _) = reparse(&relaunch_args(&s, None));
+        assert!(elevated.cap_kernel && elevated.verbose);
+        drop(s);
+        // Refusing the elevation restarts the other sources without a second question.
+        assert_eq!(app.update_captures(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn another_reader_does_not_switch_win32_capture_off_for_good() {
+        let app = App::new(Settings::default());
+        let tx = app.ingest.borrow().as_ref().unwrap().sender();
+        // Fails when a reader already runs in this session, which serves just as well.
+        let _reader = DbwinCapture::start(Source::Local, tx);
+        let (errors, denied) = app.update_captures();
+        assert_eq!((errors.len(), denied.len()), (1, 0));
+        let s = app.s.borrow();
+        assert!(!s.enabled(CapOption::Local, app.failed.get()));
+        assert!(s.cap_local, "the saved choice stays");
+    }
+
+    #[test]
+    fn loading_a_log_forgets_the_save_path_and_only_pauses_capture() {
+        let path = std::env::temp_dir().join(format!("dbgview-rs-load-{}.log", std::process::id()));
+        std::fs::write(&path, "1\t0.5\t[7] loaded\r\n").unwrap();
+        let app = App::new(Settings::default());
+        *app.save_path.borrow_mut() = Some("earlier.log".into());
+        app.load(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.store.read().unwrap().total(), 1);
+        assert_eq!(*app.save_path.borrow(), None);
+        assert!(!app.capturing());
+        assert!(app.s.borrow().capture, "the next start captures again");
     }
 }

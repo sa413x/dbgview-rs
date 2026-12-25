@@ -143,10 +143,12 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     }
 }
 
-/// `filter` is pairs of (description, pattern).
+/// `flags` are added to the common `OFN_*` ones; `filter` is pairs of (description, pattern).
 fn file_dialog(
     owner: HWND,
     save: bool,
+    flags: u32,
+    title: Option<&str>,
     filter: &[(&str, &str)],
     def_ext: &str,
     initial: Option<&str>,
@@ -164,6 +166,7 @@ fn file_dialog(
         }
     }
     let ext = wide(def_ext);
+    let title = title.map(wide);
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
@@ -172,14 +175,8 @@ fn file_dialog(
     ofn.lpstrFile = file.as_mut_ptr();
     ofn.nMaxFile = file.len() as u32;
     ofn.lpstrDefExt = ext.as_ptr();
-    ofn.Flags = OFN_EXPLORER
-        | OFN_NOCHANGEDIR
-        | OFN_PATHMUSTEXIST
-        | if save {
-            OFN_OVERWRITEPROMPT
-        } else {
-            OFN_FILEMUSTEXIST
-        };
+    ofn.lpstrTitle = title.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
+    ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | flags;
     let ok = unsafe {
         if save {
             GetSaveFileNameW(&mut ofn)
@@ -196,11 +193,33 @@ pub const LOG_FILTER: &[(&str, &str)] = &[
 ];
 
 pub fn open_file_dialog(owner: HWND) -> Option<PathBuf> {
-    file_dialog(owner, false, LOG_FILTER, "log", None)
+    file_dialog(
+        owner,
+        false,
+        OFN_FILEMUSTEXIST,
+        None,
+        LOG_FILTER,
+        "log",
+        None,
+    )
 }
 
 pub fn save_file_dialog(owner: HWND, initial: Option<&str>) -> Option<PathBuf> {
-    file_dialog(owner, true, LOG_FILTER, "log", initial)
+    file_dialog(
+        owner,
+        true,
+        OFN_OVERWRITEPROMPT,
+        None,
+        LOG_FILTER,
+        "log",
+        initial,
+    )
+}
+
+/// Where to log to. Logging appends, so an existing file raises no overwrite question.
+pub fn log_file_dialog(owner: HWND) -> Option<PathBuf> {
+    let title = "Log to File (appends to an existing file)";
+    file_dialog(owner, true, 0, Some(title), LOG_FILTER, "log", None)
 }
 
 /// `1234567` → `1,234,567`.

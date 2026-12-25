@@ -100,7 +100,12 @@ impl Store {
         for m in &b.lines {
             let text = b.line(m);
             let len = text.len();
-            let fits = self.chunks.back().is_some_and(|c| c.len() + len <= CHUNK);
+            // A full chunk takes nothing, not even an empty line: its offset would
+            // already belong to the next chunk.
+            let fits = self
+                .chunks
+                .back()
+                .is_some_and(|c| c.len() < CHUNK && c.len() + len <= CHUNK);
             if !fits {
                 self.chunks.push_back(Vec::with_capacity(CHUNK));
             }
@@ -442,6 +447,17 @@ mod tests {
         assert!(first.text.starts_with("even"));
         assert!(s.view_line(start - 1).is_none());
         assert!(s.view_line(end - 1).unwrap().text.starts_with("even 38"));
+    }
+
+    #[test]
+    fn empty_line_after_an_exactly_full_chunk_is_readable() {
+        let mut s = Store::new(0);
+        let full = "x".repeat(MAX_LINE);
+        let mut lines = vec![("p.exe", full.as_str()); CHUNK / MAX_LINE];
+        lines.push(("p.exe", ""));
+        s.append(&batch(&lines), &mut NameMap::default());
+        let (_, end) = s.view_range();
+        assert_eq!(s.view_line(end - 1).unwrap().text, "");
     }
 
     #[test]

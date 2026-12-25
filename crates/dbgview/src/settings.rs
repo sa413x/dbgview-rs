@@ -30,6 +30,42 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
+/// A capture option of the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapOption {
+    Local,
+    Global,
+    Kernel,
+    Verbose,
+}
+
+/// Capture options that failed to start. They are off for now, but [`Settings`] keeps what
+/// the user chose: that is what gets saved and handed to an elevated instance.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Failed(u8);
+
+impl Failed {
+    pub fn insert(&mut self, o: CapOption) {
+        self.0 |= 1 << o as u8;
+    }
+
+    /// Forgets the failure of `o` so that it is tried again. Verbose output needs kernel
+    /// capture, so these two go together.
+    pub fn retry(&mut self, o: CapOption) {
+        let bits = match o {
+            CapOption::Kernel | CapOption::Verbose => {
+                1 << CapOption::Kernel as u8 | 1 << CapOption::Verbose as u8
+            }
+            o => 1 << o as u8,
+        };
+        self.0 &= !bits;
+    }
+
+    fn contains(self, o: CapOption) -> bool {
+        self.0 & 1 << o as u8 != 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// Normal window rect (workspace coordinates) and maximized flag.
@@ -93,6 +129,35 @@ fn flag(v: &str) -> bool {
 }
 
 impl Settings {
+    /// Records the user's choice for a capture option.
+    pub fn set(&mut self, o: CapOption, on: bool) {
+        match o {
+            CapOption::Local => self.cap_local = on,
+            CapOption::Global => self.cap_global = on,
+            // Verbose output is a kernel capture option: it goes off with kernel capture
+            // and turns it on.
+            CapOption::Kernel => {
+                self.cap_kernel = on;
+                self.verbose &= on;
+            }
+            CapOption::Verbose => {
+                self.verbose = on;
+                self.cap_kernel |= on;
+            }
+        }
+    }
+
+    /// True when the user chose `o` and it did not fail to start.
+    pub fn enabled(&self, o: CapOption, failed: Failed) -> bool {
+        !failed.contains(o)
+            && match o {
+                CapOption::Local => self.cap_local,
+                CapOption::Global => self.cap_global,
+                CapOption::Kernel => self.cap_kernel,
+                CapOption::Verbose => self.verbose && self.enabled(CapOption::Kernel, failed),
+            }
+    }
+
     pub fn load() -> Settings {
         let mut s = Settings::default();
         let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else {
@@ -155,6 +220,7 @@ impl Settings {
                 }
             }
         }
+        s.cap_kernel |= s.verbose;
         s
     }
 

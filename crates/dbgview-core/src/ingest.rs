@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::capture::{BatchTx, Input, NO_PID, RawBatch, Source};
 use crate::hash::IdMap;
-use crate::text::decode_into;
+use crate::text::{decode_into, unfinished_utf8};
 
 /// Process id 0 in every name table is reserved for unresolved processes.
 pub const UNKNOWN_PROC: u32 = 0;
@@ -215,6 +215,8 @@ struct PidState {
     partial: String,
     partial_time: u64,
     partial_since: Instant,
+    /// Start of a UTF-8 character whose rest is in the next DBWIN buffer.
+    carry: Vec<u8>,
 }
 
 impl PidState {
@@ -227,6 +229,40 @@ impl PidState {
             partial: String::new(),
             partial_time: 0,
             partial_since: Instant::now(),
+            carry: Vec::new(),
+        }
+    }
+
+    /// Decodes a message into `dec`. The sender cuts long messages at a byte count, so a
+    /// `full` buffer may end inside a character: its bytes wait for the next buffer.
+    fn decode(&mut self, bytes: &[u8], full: bool, dec: &mut String, scratch: &mut Vec<u16>) {
+        dec.clear();
+        let joined;
+        let bytes = if self.carry.is_empty() {
+            bytes
+        } else {
+            joined = [&*std::mem::take(&mut self.carry), bytes].concat();
+            &joined
+        };
+        let held = if full { unfinished_utf8(bytes) } else { 0 };
+        let (head, tail) = bytes.split_at(bytes.len() - held);
+        decode_into(head, dec, scratch);
+        self.carry.extend_from_slice(tail);
+    }
+
+    fn pending(&self) -> bool {
+        !self.partial.is_empty() || !self.carry.is_empty()
+    }
+
+    /// Emits the pending fragment, if any: its continuation never came.
+    fn finish(&mut self, out: &mut LineBatch, scratch: &mut Vec<u16>) {
+        if !self.carry.is_empty() {
+            let carry = std::mem::take(&mut self.carry);
+            decode_into(&carry, &mut self.partial, scratch);
+        }
+        if !self.partial.is_empty() {
+            let t = self.partial_time;
+            self.emit(out, "", t);
         }
     }
 
@@ -293,12 +329,7 @@ impl Assembler {
             }
             let bytes = &b.bytes[off..off + it.len as usize];
             off += it.len as usize;
-            let full = b.src.is_dbwin() && bytes.len() >= DBWIN_FULL;
-            let mut dec = std::mem::take(&mut self.dec);
-            dec.clear();
-            decode_into(bytes, &mut dec, &mut self.scratch);
-            self.message(b.src, it.pid, it.time, full, &dec);
-            self.dec = dec;
+            self.message(b.src, it.pid, it.time, bytes);
         }
         for n in names {
             self.set_name(b.src, n.pid, &n.name);
@@ -332,25 +363,33 @@ impl Assembler {
     /// A (possibly new) process now owns `pid`: finish the old owner's fragment.
     fn set_name(&mut self, src: Source, pid: u32, name: &str) {
         let id = self.intern(name);
-        let Assembler { pids, out, .. } = self;
+        let Assembler {
+            pids, out, scratch, ..
+        } = self;
         let st = pids
             .entry((src as u64) << 32 | pid as u64)
             .or_insert_with(|| PidState::new(src, pid));
-        if !st.partial.is_empty() {
-            let t = st.partial_time;
-            st.emit(out, "", t);
-        }
+        st.finish(out, scratch);
         st.proc = id;
         st.newline_terminated = false;
     }
 
-    fn message(&mut self, src: Source, pid: u32, time: u64, full: bool, text: &str) {
+    fn message(&mut self, src: Source, pid: u32, time: u64, bytes: &[u8]) {
         let merge = self.merge;
         self.state(src, pid);
-        let Assembler { pids, out, .. } = self;
+        let Assembler {
+            pids,
+            out,
+            dec,
+            scratch,
+            ..
+        } = self;
         let st = pids
             .get_mut(&((src as u64) << 32 | pid as u64))
             .expect("state exists");
+        let full = src.is_dbwin() && bytes.len() >= DBWIN_FULL;
+        st.decode(bytes, full, dec, scratch);
+        let text = dec.as_str();
         if text.ends_with('\n') {
             st.newline_terminated = true;
         }
@@ -359,7 +398,7 @@ impl Assembler {
             st.emit(out, &rest[..p], time);
             rest = &rest[p + 1..];
         }
-        if rest.is_empty() {
+        if rest.is_empty() && st.carry.is_empty() {
             return;
         }
         if full || (merge && st.newline_terminated) {
@@ -371,11 +410,12 @@ impl Assembler {
 
     /// Emits fragments older than the flush timeout (all of them when `all`).
     pub fn flush_partials(&mut self, all: bool) {
-        let Assembler { pids, out, .. } = self;
+        let Assembler {
+            pids, out, scratch, ..
+        } = self;
         for st in pids.values_mut() {
-            if !st.partial.is_empty() && (all || st.partial_since.elapsed() >= PARTIAL_FLUSH) {
-                let t = st.partial_time;
-                st.emit(out, "", t);
+            if st.pending() && (all || st.partial_since.elapsed() >= PARTIAL_FLUSH) {
+                st.finish(out, scratch);
             }
         }
     }
@@ -443,6 +483,38 @@ mod tests {
         a.feed(&batch(Source::Local, &[(1, &long), (1, "tail")]));
         assert_eq!(a.out.lines.len(), 1);
         assert_eq!(a.out.line(&a.out.lines[0]).len(), DBWIN_FULL + 4);
+    }
+
+    #[test]
+    fn utf8_characters_cut_by_the_buffer_survive() {
+        for c in ["я", "€", "🦀"] {
+            // Every position of the cut inside the character.
+            for shift in 0..c.len() {
+                let text = "x".repeat(shift) + &c.repeat(3000);
+                let mut b = RawBatch::new(Source::Local);
+                for chunk in text.as_bytes().chunks(DBWIN_FULL) {
+                    b.push(1, 1, chunk);
+                }
+                let mut a = Assembler::default();
+                a.feed(&b);
+                assert_eq!(lines(&a), [(1, text.as_str())]);
+            }
+        }
+    }
+
+    #[test]
+    fn full_buffer_without_continuation_keeps_its_last_byte() {
+        // ANSI text: 0xE9 is a letter in cp1251/cp1252 but starts a UTF-8 character.
+        let mut msg = vec![b'x'; DBWIN_FULL - 1];
+        msg.push(0xE9);
+        let mut b = RawBatch::new(Source::Local);
+        b.push(1, 1, &msg);
+        let mut a = Assembler::default();
+        a.feed(&b);
+        assert!(a.out.lines.is_empty(), "waits for a continuation");
+        a.flush_partials(true);
+        assert_eq!(a.out.lines.len(), 1);
+        assert_eq!(a.out.line(&a.out.lines[0]).chars().count(), DBWIN_FULL);
     }
 
     #[test]

@@ -13,6 +13,14 @@ pub fn decode_into(bytes: &[u8], out: &mut String, scratch: &mut Vec<u16>) {
     }
 }
 
+/// Length of an unfinished character at the end of otherwise valid UTF-8.
+pub fn unfinished_utf8(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_none() => bytes.len() - e.valid_up_to(),
+        _ => 0,
+    }
+}
+
 fn decode_acp(bytes: &[u8], out: &mut String, scratch: &mut Vec<u16>) {
     let len = bytes.len() as i32;
     let n = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };

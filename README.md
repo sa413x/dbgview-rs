@@ -36,7 +36,7 @@
 - **Win32 & Kernel capture** — local logon session `OutputDebugString`, Global/Session 0 Win32 (services), and kernel `DbgPrint`/`DbgPrintEx` via either the Sysinternals DebugView driver or a private ETW system logger session, plus verbose kernel filter level toggling.
 - **Minimal sender overhead** — the DBWIN reader thread only copies out of the 4 KiB shared buffer and hands it back immediately. UTF-8 / system ACP decoding, line splitting/merging, process resolution, and storage run on the ingest thread.
 - **Filtering & highlighting** — `;`-separated case-insensitive substrings with `*` / `?` wildcards and `/regex/` terms, matching against message text or process name. Six customizable highlight slots and right-click quick include/exclude/highlight by process.
-- **Bounded memory & logging** — chunked in-memory arena with a configurable MiB budget (oldest-first eviction), live logging to TSV with optional size-based rotation, and log file open/save (also reads classic Sysinternals DebugView `.log` files).
+- **Bounded memory & logging** — chunked in-memory arena with a configurable MiB budget (oldest-first eviction), live logging to TSV with optional size-based rotation (*File → Log Rotation*, `--rotate-mb`), and log file open/save (also reads classic Sysinternals DebugView `.log` files).
 - **Tiny native footprint** — only `windows-sys` and `regex` as external dependencies. Built with `+crt-static`, fat LTO, and stripped symbols, so each `.exe` runs standalone without `vcruntime140.dll`.
 
 ## Building from source
@@ -98,7 +98,7 @@ dbgview.exe /k /g /l C:\logs\capture.log
 | `/k` | Enable kernel capture on startup *(admin)* |
 | `/g` | Enable Global Win32 (Session 0) capture on startup *(admin)* |
 | `/v` | Enable verbose kernel output *(admin, implies `/k`)* |
-| `/l <file>` | Start logging to `<file>` immediately |
+| `/l <file>` | Start logging to `<file>` immediately; appends, and rotates as set in *File → Log Rotation* |
 
 Settings (window placement, columns, font, filters, highlight colors, memory limit, rotation) are saved to `%APPDATA%\dbgview-rs\dbgview.ini`.
 
