@@ -1812,9 +1812,9 @@ impl App {
                 wp.showCmd == SW_SHOWMAXIMIZED as u32,
             ));
         }
-        for c in 0..COLUMNS {
+        for (c, width) in s.columns.iter_mut().enumerate() {
             let w = send(list, LVM_GETCOLUMNWIDTH, c, 0) as i32;
-            s.columns[c] = (w as i64 * 96 / dpi as i64) as i32;
+            *width = (w as i64 * 96 / dpi as i64) as i32;
         }
         s.save();
     }

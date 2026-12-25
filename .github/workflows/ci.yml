@@ -13,8 +13,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup component add clippy
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The oldest supported Rust (rust-version in Cargo.toml): checks that it still
+      # builds, and new lints of later releases do not break CI.
+      - run: rustup toolchain install 1.88 --profile minimal --component clippy
+      - run: cargo +1.88 clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   build:
