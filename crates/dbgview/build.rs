@@ -11,9 +11,10 @@ const RT_VERSION: u16 = 16;
 const RT_MANIFEST: u16 = 24;
 const LANG_EN_US: u16 = 0x0409;
 
+/// `{VERSION}` is replaced with the package version.
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="dbgview-rs" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="dbgview-rs" version="{VERSION}"/>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
@@ -138,18 +139,17 @@ fn version_node(buf: &mut Vec<u8>, key: &str, value: Value, children: &dyn Fn(&m
     buf[start..start + 2].copy_from_slice(&len.to_le_bytes());
 }
 
+/// Major, minor and patch of the package version.
+fn version_numbers() -> [u32; 3] {
+    ["MAJOR", "MINOR", "PATCH"].map(|part| {
+        let v = env::var(format!("CARGO_PKG_VERSION_{part}")).unwrap();
+        v.parse().unwrap()
+    })
+}
+
 fn version_info() -> Vec<u8> {
     let ver = env::var("CARGO_PKG_VERSION").unwrap();
-    let parts: Vec<u16> = ver
-        .split(['.', '-'])
-        .take(3)
-        .map(|p| p.parse().unwrap_or(0))
-        .collect();
-    let (ma, mi, pa) = (
-        parts[0] as u32,
-        parts.get(1).copied().unwrap_or(0) as u32,
-        parts.get(2).copied().unwrap_or(0) as u32,
-    );
+    let [ma, mi, pa] = version_numbers();
     let mut fixed = Vec::new();
     for v in [
         0xFEEF_04BD,
@@ -209,7 +209,9 @@ fn main() {
     }
     let mut res = Vec::new();
     resource(&mut res, 0, 0, 0, &[]); // the empty leading entry every .res starts with
-    resource(&mut res, RT_MANIFEST, 1, LANG_EN_US, MANIFEST.as_bytes());
+    let [ma, mi, pa] = version_numbers();
+    let manifest = MANIFEST.replace("{VERSION}", &format!("{ma}.{mi}.{pa}.0"));
+    resource(&mut res, RT_MANIFEST, 1, LANG_EN_US, manifest.as_bytes());
 
     let ico = fs::read("res/dbgview.ico").expect("read res/dbgview.ico");
     icon_resources(&mut res, &ico);

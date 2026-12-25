@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "dbgcat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbgview-core",
  "windows-sys",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "dbgspam"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbgview-core",
  "windows-sys",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "dbgview"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dbgview-core",
  "regex",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "dbgview-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex",
  "windows-sys",
